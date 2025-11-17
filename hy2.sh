@@ -163,6 +163,61 @@ do_uninstall() {
     fi
 }
 
+modify_config() {
+    if [ ! -f "${CONFIG_FILE}" ]; then
+        _warn "未找到配置文件 ${CONFIG_FILE}，请先安装后再修改。"
+        return
+    fi
+
+    local current_port current_password new_port new_password
+    current_port=$(grep '^listen:' "${CONFIG_FILE}" | awk '{print $2}' | sed 's/://')
+    current_password=$(grep -m1 '^  password:' "${CONFIG_FILE}" | awk '{print $2}')
+    current_port=${current_port:-${DEFAULT_PORT}}
+    current_password=${current_password:-${DEFAULT_PASSWORD}}
+
+    read -p $'\033[0;36m请输入新的监听端口 [当前: '"${current_port}"']: \033[0m' input_port
+    new_port="${input_port:-${current_port}}"
+    if ! [[ "$new_port" =~ ^[0-9]+$ ]] || [ "$new_port" -lt 1 ] || [ "$new_port" -gt 65535 ]; then
+        _error "无效的端口号: ${new_port}。请输入 1-65535 之间的数字。"
+    fi
+
+    read -p $'\033[0;36m是否修改密码? (y/N):\033[0m ' change_pw
+    if [[ "$change_pw" =~ ^[Yy]$ ]]; then
+        read -s -p $'\033[0;36m请输入新密码: \033[0m' input_password
+        echo
+        [ -z "$input_password" ] && _error "密码不能为空"
+        new_password="${input_password}"
+    else
+        new_password="${current_password}"
+    fi
+
+    generate_config "${new_port}" "${new_password}"
+    _cmd systemctl restart hysteria-server
+    _info "配置已更新并重启服务。"
+    _info "当前端口: ${new_port}"
+    _info "当前密码: ${new_password}"
+}
+
+show_status() {
+    _info "Hysteria 服务状态:"
+    systemctl status hysteria-server --no-pager -l || _warn "无法获取服务状态，请确认是否已安装。"
+}
+
+show_logs() {
+    _info "最近的服务日志 (50 行):"
+    journalctl -u hysteria-server -n 50 --no-pager || _warn "无法读取日志，请确认是否已安装或有足够权限。"
+}
+
+show_config() {
+    if [ ! -f "${CONFIG_FILE}" ]; then
+        _warn "未找到配置文件 ${CONFIG_FILE}，请先安装后再查看。"
+        return
+    fi
+
+    _info "当前配置内容:"
+    cat "${CONFIG_FILE}"
+}
+
 # 显示主菜单
 show_menu() {
     clear
@@ -172,9 +227,13 @@ show_menu() {
     echo "===================================="
     echo " 1) 安装 Hysteria 2"
     echo " 2) 卸载 Hysteria 2"
+    echo " 3) 修改配置并重启"
+    echo " 4) 查看服务状态"
+    echo " 5) 查看服务日志"
+    echo " 6) 查看当前配置"
     echo " *) 退出脚本"
     echo "------------------------------------"
-    read -p "请输入选项 [1-2]: " choice
+    read -p "请输入选项 [1-6]: " choice
 }
 
 # --- 主逻辑 ---
@@ -188,6 +247,18 @@ case "$choice" in
         ;;
     2)
         do_uninstall
+        ;;
+    3)
+        modify_config
+        ;;
+    4)
+        show_status
+        ;;
+    5)
+        show_logs
+        ;;
+    6)
+        show_config
         ;;
     *)
         _info "退出脚本。"
