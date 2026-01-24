@@ -301,8 +301,7 @@ EOF
   a2ensite "${DOMAIN}.conf" >/dev/null
   a2ensite "${DOMAIN}-ssl.conf" >/dev/null
 
-  systemctl reload apache2 || systemctl restart apache2
-  ok "Apache 站点已写入并加载"
+  ok "Apache 站点已写入"
 }
 
 create_self_signed_cert() {
@@ -452,9 +451,14 @@ install_all() {
   write_v2ray_wrapper_and_service
 
   apache_enable_modules
-  write_apache_vhosts
   create_self_signed_cert
-  systemctl restart apache2
+  write_apache_vhosts
+  if [[ -f "${CERT_CRT}" && -f "${CERT_KEY}" ]]; then
+    systemctl reload apache2 || systemctl restart apache2
+    ok "Apache 已重新加载"
+  else
+    warn "未找到证书文件，跳过 Apache 重新加载"
+  fi
 
   save_state
   check_file_dir
