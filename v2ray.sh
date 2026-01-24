@@ -9,8 +9,8 @@ set -euo pipefail
 #   * /natsu -> ws://127.0.0.1:<WS_BACKEND_PORT>/natsu
 #   * /file  -> Alias /usr/downloads (no create; warn if missing)
 #   * others -> reverse proxy https://www.honda.com/
-# - Certbot webroot, renew every 2 months (systemd timer)
-# - Uninstall removes Apache cleanly, keeps /etc/letsencrypt certs
+# - Self-signed TLS certificate (10 years)
+# - Uninstall removes Apache cleanly and deletes self-signed certs
 # =========================================================
 
 V2RAY_ZIP_URL="https://github.com/manatsu525/roo/releases/download/1/v2ray-linux-64.zip"
@@ -21,14 +21,10 @@ STATE_FILE="${ETC_DIR}/manager.conf"
 
 APACHE_SITES_AVAIL="/etc/apache2/sites-available"
 LE_WEBROOT="/var/www/letsencrypt"
-
-CERT_EMAIL="lineair069@gmail.com"
+CERT_DIR="/etc/v2ray/certs"
 
 SERVICE_V2RAY="/etc/systemd/system/v2ray.service"
 WRAPPER_BIN="/usr/local/bin/v2ray-wrapper"
-
-RENEW_SERVICE="/etc/systemd/system/certbot-renew-2month.service"
-RENEW_TIMER="/etc/systemd/system/certbot-renew-2month.timer"
 
 color() { local c="$1"; shift; echo -e "\033[${c}m$*\033[0m"; }
 info() { color "36" "[*] $*"; }
@@ -53,13 +49,18 @@ apt_install() {
   apt-get update -y
   apt-get install -y --no-install-recommends \
     ca-certificates curl unzip uuid-runtime openssl \
-    apache2 certbot
+    apache2
   ok "依赖安装完成"
 }
 
 ensure_dirs() {
-  mkdir -p "${INSTALL_DIR}" "${ETC_DIR}" "${LOG_DIR}" "${LE_WEBROOT}/.well-known/acme-challenge"
+  mkdir -p "${INSTALL_DIR}" "${ETC_DIR}" "${LOG_DIR}" "${LE_WEBROOT}"
   chmod 755 "${LE_WEBROOT}" || true
+}
+
+set_cert_paths() {
+  CERT_KEY="${CERT_DIR}/${DOMAIN}.key"
+  CERT_CRT="${CERT_DIR}/${DOMAIN}.crt"
 }
 
 gen_uuid() {
@@ -244,23 +245,16 @@ write_apache_vhosts() {
   info "写入 Apache 站点配置..."
   local conf80="${APACHE_SITES_AVAIL}/${DOMAIN}.conf"
   local conf443="${APACHE_SITES_AVAIL}/${DOMAIN}-ssl.conf"
+  set_cert_paths
 
-  # 80: only acme webroot + redirect to https
+  # 80: redirect to https
   cat > "${conf80}" <<EOF
 <VirtualHost *:80>
     ServerName ${DOMAIN}
 
     DocumentRoot ${LE_WEBROOT}
 
-    Alias /.well-known/acme-challenge/ ${LE_WEBROOT}/.well-known/acme-challenge/
-    <Directory "${LE_WEBROOT}/.well-known/acme-challenge/">
-        Options None
-        AllowOverride None
-        Require all granted
-    </Directory>
-
     RewriteEngine On
-    RewriteCond %{REQUEST_URI} !^/\.well-known/acme-challenge/
     RewriteRule ^/(.*)$ https://%{HTTP_HOST}/\$1 [R=301,L]
 </VirtualHost>
 EOF
@@ -271,8 +265,8 @@ EOF
     ServerName ${DOMAIN}
 
     SSLEngine on
-    SSLCertificateFile /etc/letsencrypt/live/${DOMAIN}/fullchain.pem
-    SSLCertificateKeyFile /etc/letsencrypt/live/${DOMAIN}/privkey.pem
+    SSLCertificateFile ${CERT_CRT}
+    SSLCertificateKeyFile ${CERT_KEY}
 
     Protocols h2 http/1.1
 
@@ -311,51 +305,24 @@ EOF
   ok "Apache 站点已写入并加载"
 }
 
-obtain_cert() {
-  info "申请/检查 Let's Encrypt 证书（webroot）..."
-  if [[ -d "/etc/letsencrypt/live/${DOMAIN}" ]]; then
-    ok "检测到已有证书：/etc/letsencrypt/live/${DOMAIN}（跳过申请）"
+create_self_signed_cert() {
+  info "生成自签 TLS 证书（10 年）..."
+  mkdir -p "${CERT_DIR}"
+  set_cert_paths
+  if [[ -f "${CERT_CRT}" && -f "${CERT_KEY}" ]]; then
+    ok "检测到已有自签证书：${CERT_CRT}（跳过生成）"
     return 0
   fi
 
-  # 先确保 80 vhost 生效，acme challenge 可访问
-  systemctl restart apache2
+  openssl req -x509 -nodes -newkey rsa:2048 \
+    -days 3650 \
+    -keyout "${CERT_KEY}" \
+    -out "${CERT_CRT}" \
+    -subj "/CN=${DOMAIN}"
 
-  certbot certonly --webroot -w "${LE_WEBROOT}" \
-    -d "${DOMAIN}" \
-    --email "${CERT_EMAIL}" \
-    --agree-tos --non-interactive --rsa-key-size 2048
-
-  ok "证书申请完成：/etc/letsencrypt/live/${DOMAIN}"
-}
-
-setup_renew_timer() {
-  info "配置证书自动续期（每两个月一次）..."
-  cat > "${RENEW_SERVICE}" <<'EOF'
-[Unit]
-Description=Renew Let's Encrypt certificates (every 2 months)
-
-[Service]
-Type=oneshot
-ExecStart=/usr/bin/certbot renew --quiet --deploy-hook "/bin/systemctl reload apache2"
-EOF
-
-  cat > "${RENEW_TIMER}" <<'EOF'
-[Unit]
-Description=Run certbot renew every 2 months
-
-[Timer]
-# 每两个月一次：1/3/5/7/9/11 月 1 号 03:00
-OnCalendar=*-01,03,05,07,09,11-01 03:00:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-EOF
-
-  systemctl daemon-reload
-  systemctl enable --now certbot-renew-2month.timer
-  ok "续期定时器已启用：systemctl list-timers | grep certbot-renew-2month"
+  chmod 600 "${CERT_KEY}"
+  chmod 644 "${CERT_CRT}"
+  ok "自签证书已生成：${CERT_CRT}"
 }
 
 prompt_install_params() {
@@ -486,9 +453,8 @@ install_all() {
 
   apache_enable_modules
   write_apache_vhosts
-  obtain_cert
+  create_self_signed_cert
   systemctl restart apache2
-  setup_renew_timer
 
   save_state
   check_file_dir
@@ -511,13 +477,8 @@ stop_and_remove_v2ray() {
   ok "V2Ray 已移除"
 }
 
-remove_apache_clean_keep_cert() {
-  info "清理 Apache（保留 /etc/letsencrypt 证书）..."
-
-  # 先停 timer（避免卸载过程中 reload apache2）
-  systemctl disable --now certbot-renew-2month.timer >/dev/null 2>&1 || true
-  rm -f "${RENEW_SERVICE}" "${RENEW_TIMER}"
-  systemctl daemon-reload || true
+remove_apache_clean() {
+  info "清理 Apache..."
 
   # 卸载 Apache 之前，尽量删掉我们写入的站点配置（若存在）
   if load_state; then
@@ -533,7 +494,8 @@ remove_apache_clean_keep_cert() {
   apt-get purge -y apache2 apache2-bin apache2-data apache2-utils >/dev/null 2>&1 || true
   apt-get autoremove -y --purge >/dev/null 2>&1 || true
 
-  ok "Apache 已清理（证书目录 /etc/letsencrypt 未动）"
+  rm -rf "${CERT_DIR}"
+  ok "Apache 已清理（自签证书已删除）"
 }
 
 uninstall_all() {
@@ -544,9 +506,9 @@ uninstall_all() {
   fi
 
   stop_and_remove_v2ray
-  remove_apache_clean_keep_cert
+  remove_apache_clean
 
-  warn "已卸载完成。注意：证书文件保留在 /etc/letsencrypt，但续期定时器已移除。"
+  warn "已卸载完成。"
 }
 
 reinstall_all() {
@@ -564,9 +526,6 @@ status_all() {
   info "Apache 状态："
   systemctl status apache2 --no-pager || true
   echo
-  info "证书续期 timer："
-  systemctl status certbot-renew-2month.timer --no-pager || true
-  echo
 }
 
 menu() {
@@ -576,7 +535,7 @@ menu() {
   echo "  WS 路径: /natsu   文件: /file"
   echo "=============================="
   echo "1) 安装/搭建"
-  echo "2) 卸载（清 Apache，保留证书）"
+  echo "2) 卸载（清 Apache，删除自签证书）"
   echo "3) 重新搭建（卸载+安装）"
   echo "4) 显示 VMess URL"
   echo "5) 查看状态"
